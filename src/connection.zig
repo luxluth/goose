@@ -135,6 +135,22 @@ pub const BusType = enum {
     Accessibility,
 };
 
+/// Flags passed to `org.freedesktop.DBus.RequestName`.
+pub const RequestNameFlags = packed struct(u32) {
+    allow_replacement: bool = false,
+    replace_existing: bool = false,
+    do_not_queue: bool = false,
+    _padding: u29 = 0,
+};
+
+/// Reply codes returned by `org.freedesktop.DBus.RequestName`.
+pub const RequestNameReply = enum(u32) {
+    PrimaryOwner = 1,
+    InQueue = 2,
+    Exists = 3,
+    AlreadyOwner = 4,
+};
+
 pub const SocketReader = struct {
     interface: std.Io.Reader,
     fd: std.posix.fd_t,
@@ -616,15 +632,8 @@ pub const Connection = struct {
         self.__allocator.free(self.__reader_buf);
     }
 
-    const RequestNameFlags = enum(u32) {
-        None = 0,
-        AllowReplacement = 1,
-        ReplaceExisting = 2,
-        DoNotQueue = 4,
-    };
-
-    /// Requests a well-known name on the bus.
-    pub fn requestName(self: *Connection, name: [:0]const u8) !void {
+    /// Requests a well-known name on the bus with explicit flags and returns the bus reply.
+    pub fn requestNameWithFlags(self: *Connection, name: [:0]const u8, flags: RequestNameFlags) !RequestNameReply {
         const Str = Value.String();
         const U32 = Value.Uint32();
 
@@ -635,25 +644,21 @@ pub const Connection = struct {
 
         var dwriter = DBusWriter.init(&body_arr, self.__allocator, .little);
 
-        const flags =
-            @backingInt(RequestNameFlags.DoNotQueue) |
-            @backingInt(RequestNameFlags.ReplaceExisting);
-
         try Str.new(name).ser(&dwriter);
-        try U32.new(flags).ser(&dwriter);
+        try U32.new(@bitCast(flags)).ser(&dwriter);
 
         const header = core.MessageHeader{
             .message_type = core.MessageType.MethodCall,
-            .flags = flags,
+            .flags = @backingInt(core.MessageFlag.__EMPTY),
             .proto_version = 1,
             .body_length = @intCast(body_arr.items.len),
             .serial = serial,
             .header_fields = @constCast(&[_]core.HeaderField{
-                .{ .code = core.HeaderFieldCode.Destination, .value = .{ .Destination = "org.freedesktop.DBus" } },
-                .{ .code = core.HeaderFieldCode.Interface, .value = .{ .Interface = "org.freedesktop.DBus" } },
-                .{ .code = core.HeaderFieldCode.Path, .value = .{ .Path = "/org/freedesktop/DBus" } },
-                .{ .code = core.HeaderFieldCode.Member, .value = .{ .Member = "RequestName" } },
-                .{ .code = core.HeaderFieldCode.Signature, .value = .{ .Signature = "su" } },
+                .{ .code = .Destination, .value = .{ .Destination = "org.freedesktop.DBus" } },
+                .{ .code = .Interface, .value = .{ .Interface = "org.freedesktop.DBus" } },
+                .{ .code = .Path, .value = .{ .Path = "/org/freedesktop/DBus" } },
+                .{ .code = .Member, .value = .{ .Member = "RequestName" } },
+                .{ .code = .Signature, .value = .{ .Signature = "su" } },
             }),
         };
 
@@ -663,12 +668,28 @@ pub const Connection = struct {
         defer bytes.deinit(self.__allocator);
         var response = try self.call(bytes.items, serial);
         defer self.freeMessage(&response);
+
         if (response.header.message_type == .Error) {
             for (response.header.header_fields) |f| {
                 if (f.code == .ErrorName) {
                     std.debug.print("[goose] RequestName failed with ErrorName: {s}\n", .{f.value.ErrorName});
                 }
             }
+            return error.RequestNameFailed;
+        }
+
+        var decoder = message.BodyDecoder.fromMessage(self.__allocator, response);
+        const code = try decoder.decode(u32);
+        return @fromBackingInt(code);
+    }
+
+    /// Requests a well-known name on the bus using `do_not_queue`.
+    pub fn requestName(self: *Connection, name: [:0]const u8) !void {
+        const reply = try self.requestNameWithFlags(name, .{ .do_not_queue = true });
+        switch (reply) {
+            .PrimaryOwner, .AlreadyOwner => {},
+            .Exists => return error.NameAlreadyExists,
+            .InQueue => return error.NameInQueue,
         }
     }
 
@@ -1522,3 +1543,15 @@ const SocketIterator = struct {
         return null;
     }
 };
+
+test "RequestNameFlags bit layout matches D-Bus specification" {
+    try std.testing.expectEqual(@as(u32, 0), @as(u32, @bitCast(RequestNameFlags{})));
+    try std.testing.expectEqual(@as(u32, 1), @as(u32, @bitCast(RequestNameFlags{ .allow_replacement = true })));
+    try std.testing.expectEqual(@as(u32, 2), @as(u32, @bitCast(RequestNameFlags{ .replace_existing = true })));
+    try std.testing.expectEqual(@as(u32, 4), @as(u32, @bitCast(RequestNameFlags{ .do_not_queue = true })));
+    try std.testing.expectEqual(@as(u32, 7), @as(u32, @bitCast(RequestNameFlags{
+        .allow_replacement = true,
+        .replace_existing = true,
+        .do_not_queue = true,
+    })));
+}

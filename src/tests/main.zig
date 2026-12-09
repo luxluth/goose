@@ -184,6 +184,29 @@ pub fn main(init: std.process.Init) !void {
         const NotiProp = union(enum) { Bool: bool, String: GStr };
         const dnd = noti_proxy.getProperty(NotiProp, "Dnd") catch NotiProp{ .Bool = false };
         std.debug.print("Notifications Dnd: {}\n", .{dnd.Bool});
+
+        const empty_actions = [_]GStr{};
+        const empty_hints = std.StringHashMap(GVariant).init(allocator);
+
+        const args = .{
+            GStr.new("Goose"), // app_name
+            @as(u32, 0), // replaces_id
+            GStr.new("dialog-information"), // app_icon
+            GStr.new("Honk!"), // summary
+            GStr.new("Pure Zig D-Bus in action."), // body
+            empty_actions[0..], // actions
+            empty_hints, // hints
+            @as(i32, 4000), // expire_timeout (ms)
+        };
+
+        var reply = try noti_proxy.call("Notify", args);
+        defer reply.deinit();
+        if (reply.msg.isError()) {
+            std.debug.print("[notifiaction::error]: {s}", .{reply.msg.getErrorName() orelse ""});
+        } else {
+            const notification_id = try reply.expect(u32);
+            std.debug.print("Notification sent! ID: {d}\n", .{notification_id});
+        }
     }
 
     // Example 9: Owned Decoding Test

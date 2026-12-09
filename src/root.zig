@@ -21,6 +21,8 @@ pub const ResolvedFd = core.value.ResolvedFd;
 pub const Connection = @import("connection.zig").Connection;
 pub const BusType = @import("connection.zig").BusType;
 pub const Backend = @import("connection.zig").Backend;
+pub const RequestNameFlags = @import("connection.zig").RequestNameFlags;
+pub const RequestNameReply = @import("connection.zig").RequestNameReply;
 pub const SignalHandler = @import("common.zig").SignalHandler;
 
 test {
