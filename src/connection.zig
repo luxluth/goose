@@ -4,6 +4,7 @@ const net = std.Io.net;
 const core = @import("core.zig");
 const message = @import("message_utils.zig");
 const common = @import("common.zig");
+const MatchRule = @import("match_rule.zig").MatchRule;
 const dispatcher = @import("dispatcher.zig");
 const xml_generator = @import("xml_generator.zig");
 const Value = core.value.Value;
@@ -299,6 +300,8 @@ pub const Connection = struct {
     is_running: std.atomic.Value(bool),
     serve_futex: std.atomic.Value(u32),
     is_initialized: bool = false,
+    /// The unique name (e.g. ":1.42") assigned to this connection by the bus.
+    unique_name: [:0]const u8 = "",
     signal_handlers_mutex: std.Io.Mutex = .init,
     signal_handlers: std.ArrayList(common.SignalHandler),
     registered_interfaces: std.ArrayList(common.InterfaceWrapper),
@@ -596,6 +599,10 @@ pub const Connection = struct {
         defer bytes.deinit(self.__allocator);
         var response = try self.call(bytes.items, serial);
         defer self.freeMessage(&response);
+        if (response.isError()) return error.HelloFailed;
+
+        var decoder = message.BodyDecoder.fromMessage(self.__allocator, response);
+        self.unique_name = (try decoder.decodeAlloc(GStr)).s;
     }
 
     /// This function closes the underlying socket and terminates background threads.
@@ -625,7 +632,9 @@ pub const Connection = struct {
         self.pending_calls.deinit();
         self.dispatch_queue.deinit(self);
 
+        for (self.signal_handlers.items) |*handler| handler.arena.deinit();
         self.signal_handlers.deinit(self.__allocator);
+        if (self.unique_name.len > 0) self.__allocator.free(self.unique_name);
 
         for (self.registered_interfaces.items) |*wrapper| {
             wrapper.destroy(wrapper, self.__allocator);
@@ -950,7 +959,7 @@ pub const Connection = struct {
             self.signal_handlers_mutex.lockUncancelable(self.io);
             defer self.signal_handlers_mutex.unlock(self.io);
             for (self.signal_handlers.items) |handler| {
-                if (msg.isSignal(handler.interface, handler.member)) {
+                if (handler.rule.matches(msg)) {
                     handler.callback(handler.ctx, msg);
                 }
             }
@@ -1138,7 +1147,6 @@ pub const Connection = struct {
     pub fn addMatch(self: *Connection, match: [:0]const u8) !void {
         var encoder = try message.BodyEncoder.encode(self.__allocator, GStr.new(match));
         defer encoder.deinit();
-        // We don't care about the return value usually for AddMatch
         var reply = try self.methodCall(
             "org.freedesktop.DBus",
             "/org/freedesktop/DBus",
@@ -1147,7 +1155,11 @@ pub const Connection = struct {
             encoder.signature(),
             encoder.body(),
         );
-        self.freeMessage(&reply);
+        defer self.freeMessage(&reply);
+        if (reply.isError()) {
+            log.err("AddMatch failed for rule \"{s}\": {s}", .{ match, reply.getErrorName() orelse "unknown error" });
+            return error.AddMatchFailed;
+        }
     }
 
     /// Performs a synchronous D-Bus method call.
@@ -1233,13 +1245,39 @@ pub const Connection = struct {
         msg.fds = &.{};
     }
 
-    /// Registers a callback for a specific D-Bus signal.
+    /// Subscribes to the signals matching `rule`: adds the rule to the bus and calls `callback`
+    /// for each signal that matches it. `rule` is copied. Its `type` can be left unset, but
+    /// can't be anything other than `.Signal`.
+    pub fn subscribe(self: *Connection, rule: MatchRule, callback: *const fn (ctx: ?*anyopaque, msg: core.Message) void, ctx: ?*anyopaque) !void {
+        var signal_rule = rule;
+        if (rule.type) |t| {
+            if (t != .Signal) return error.NotASignalRule;
+        } else {
+            signal_rule.type = .Signal;
+        }
+
+        const match = try signal_rule.allocString(self.__allocator);
+        defer self.__allocator.free(match);
+        try self.addMatch(match);
+        try self.addSignalHandler(signal_rule, callback, ctx);
+    }
+
+    /// Registers a callback for a specific D-Bus signal, whatever object path it comes from.
+    /// This doesn't ask the bus for the signal: use it with `addMatch`, or use `subscribe` to do both.
     pub fn registerSignalHandler(self: *Connection, interface: []const u8, member: []const u8, callback: *const fn (ctx: ?*anyopaque, msg: core.Message) void, ctx: ?*anyopaque) !void {
+        return self.addSignalHandler(.{ .type = .Signal, .interface = interface, .member = member }, callback, ctx);
+    }
+
+    fn addSignalHandler(self: *Connection, rule: MatchRule, callback: *const fn (ctx: ?*anyopaque, msg: core.Message) void, ctx: ?*anyopaque) !void {
+        var arena: std.heap.ArenaAllocator = .init(self.__allocator);
+        errdefer arena.deinit();
+        const owned_rule = try rule.dupe(arena.allocator());
+
         self.signal_handlers_mutex.lockUncancelable(self.io);
         defer self.signal_handlers_mutex.unlock(self.io);
         try self.signal_handlers.append(self.__allocator, .{
-            .interface = interface,
-            .member = member,
+            .arena = arena,
+            .rule = owned_rule,
             .callback = callback,
             .ctx = ctx,
         });

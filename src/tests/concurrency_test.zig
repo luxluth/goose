@@ -268,5 +268,123 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("PASS: Single-threaded poll backend dispatched signal without threads.\n", .{});
     }
 
+    std.debug.print("\n=== Test 5: Signal Path Filtering ===\n", .{});
+    {
+        var conn = try Connection.init(allocator, .Session, init.io, init.environ_map);
+        defer conn.close();
+
+        const Counter = std.atomic.Value(u32);
+        const callbacks = struct {
+            fn typed(count: *Counter, _: @Tuple(&[_]type{u32})) void {
+                _ = count.fetchAdd(1, .release);
+            }
+            fn raw(ctx: ?*anyopaque, _: goose.core.Message) void {
+                const count: *Counter = @ptrCast(@alignCast(ctx.?));
+                _ = count.fetchAdd(1, .release);
+            }
+        };
+
+        const iface = "dev.goose.test.PathSignals";
+        var count_a: Counter = .init(0);
+        var count_b: Counter = .init(0);
+        var count_any: Counter = .init(0);
+
+        // The path only has to live until connectSignal returns.
+        const path_a = try allocator.dupeSentinel(u8, "/dev/goose/test/A", 0);
+        {
+            defer allocator.free(path_a);
+            const proxy_a: goose.proxy.Proxy = .init(&conn, "dev.goose.test", path_a, iface);
+            try proxy_a.connectSignal(@Tuple(&[_]type{u32}), "PathSig", &count_a, callbacks.typed);
+        }
+        const proxy_b: goose.proxy.Proxy = .init(&conn, "dev.goose.test", "/dev/goose/test/B", iface);
+        try proxy_b.connectSignal(@Tuple(&[_]type{u32}), "PathSig", &count_b, callbacks.typed);
+
+        // Registered last, so once it has seen every signal the other handlers are done too.
+        try conn.addMatch("type='signal',interface='dev.goose.test.PathSignals'");
+        try conn.registerSignalHandler(iface, "PathSig", callbacks.raw, &count_any);
+
+        const paths = [_][:0]const u8{ "/dev/goose/test/A", "/dev/goose/test/B", "/dev/goose/test/A", "/dev/goose/test/C" };
+        for (paths) |path| {
+            var sig = goose.signal("PathSig", u32);
+            sig.interface = iface;
+            sig.path = path;
+            try sig.trigger(&conn, 1);
+        }
+
+        var attempts: usize = 0;
+        while (count_any.load(.acquire) < paths.len and attempts < 100) : (attempts += 1) {
+            var req = std.os.linux.timespec{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
+            _ = std.os.linux.nanosleep(&req, null);
+        }
+
+        const a = count_a.load(.acquire);
+        const b = count_b.load(.acquire);
+        const any = count_any.load(.acquire);
+        if (a != 2 or b != 1 or any != paths.len) {
+            std.debug.print("FAIL: Expected A=2 B=1 any=4, got A={d} B={d} any={d}\n", .{ a, b, any });
+            return error.PathFilterFailed;
+        }
+        std.debug.print("PASS: Each proxy only received signals from its own path.\n", .{});
+    }
+
+    std.debug.print("\n=== Test 6: Subscribing with a MatchRule ===\n", .{});
+    {
+        var conn = try Connection.init(allocator, .Session, init.io, init.environ_map);
+        defer conn.close();
+
+        const Counter = std.atomic.Value(u32);
+        const onSignal = struct {
+            fn f(ctx: ?*anyopaque, _: goose.core.Message) void {
+                const count: *Counter = @ptrCast(@alignCast(ctx.?));
+                _ = count.fetchAdd(1, .release);
+            }
+        }.f;
+
+        const iface = "dev.goose.test.RuleSignals";
+        // Each rule is the only one on the bus that lets its signal through, so this
+        // checks the bus's reading of the rule as well as ours.
+        const Case = struct { rule: goose.MatchRule, path: [:0]const u8, arg: [:0]const u8 };
+        const cases = [_]Case{
+            .{ .rule = .{ .interface = iface, .path = .{ .namespace = "/dev/goose/ns" } }, .path = "/dev/goose/ns/child", .arg = "" },
+            .{ .rule = .{ .interface = iface, .args = &.{.{ .index = 0, .match = .{ .string = "it's, \\ ok" } }} }, .path = "/x", .arg = "it's, \\ ok" },
+            .{ .rule = .{ .interface = iface, .args = &.{.{ .index = 0, .match = .{ .path = "/aa/" } }} }, .path = "/x", .arg = "/aa/bb" },
+            .{ .rule = .{ .interface = iface, .arg0_namespace = "com.example" }, .path = "/x", .arg = "com.example.foo" },
+            .{ .rule = .{ .interface = iface, .sender = conn.unique_name, .member = "Last" }, .path = "/x", .arg = "" },
+        };
+        var counts: [cases.len]Counter = @splat(.init(0));
+        for (cases, &counts) |case, *count| try conn.subscribe(case.rule, onSignal, count);
+
+        const names = [_][:0]const u8{ "Sig", "Sig", "Sig", "Sig", "Last" };
+        for (cases, names) |case, name| {
+            var sig = goose.signal(name, GStr);
+            sig.interface = iface;
+            sig.path = case.path;
+            try sig.trigger(&conn, GStr.new(case.arg));
+        }
+
+        var attempts: usize = 0;
+        while (counts[cases.len - 1].load(.acquire) == 0 and attempts < 100) : (attempts += 1) {
+            var req = std.os.linux.timespec{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
+            _ = std.os.linux.nanosleep(&req, null);
+        }
+        for (&counts, 0..) |*count, i| {
+            const n = count.load(.acquire);
+            if (n != 1) {
+                std.debug.print("FAIL: Rule {d} matched {d} signals instead of 1\n", .{ i, n });
+                return error.MatchRuleFailed;
+            }
+        }
+
+        // Neither of these can ever deliver anything, so they must not fail silently.
+        if (conn.subscribe(.{ .type = .MethodCall }, onSignal, &counts[0])) |_| {
+            return error.SubscribeShouldFail;
+        } else |err| if (err != error.NotASignalRule) return err;
+        if (conn.subscribe(.{ .path = .{ .exact = "not a path" } }, onSignal, &counts[0])) |_| {
+            return error.SubscribeShouldFail;
+        } else |err| if (err != error.AddMatchFailed) return err;
+
+        std.debug.print("PASS: Every rule matched its own signal, and invalid rules were refused.\n", .{});
+    }
+
     std.debug.print("\nAll concurrency and lifecycle tests passed!\n", .{});
 }

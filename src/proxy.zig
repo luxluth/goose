@@ -119,6 +119,8 @@ pub const Proxy = struct {
     }
 
     /// Subscribes to a D-Bus signal on this proxy's interface and registers a typed callback.
+    /// Only signals emitted from this proxy's object path are delivered. To listen on any path,
+    /// or to filter on anything else, use `Connection.subscribe`.
     /// `SignalArgs` must be a tuple representing the signal's argument types (e.g. `@Tuple(&[_]type{ GStr, u32 })`).
     /// NOTE: The arguments are only valid for the duration of the callback; copy anything that must outlive it.
     pub fn connectSignal(
@@ -128,10 +130,6 @@ pub const Proxy = struct {
         ctx: anytype,
         comptime callback: fn (@TypeOf(ctx), SignalArgs) void,
     ) !void {
-        const match = try std.fmt.allocPrintSentinel(self.conn.__allocator, "type='signal',interface='{s}',member='{s}'", .{ self.interface, member }, 0);
-        defer self.conn.__allocator.free(match);
-        try self.conn.addMatch(match);
-
         const Wrapper = struct {
             fn handle(raw_ctx: ?*anyopaque, msg: core.Message) void {
                 const typed_ctx: @TypeOf(ctx) = @ptrCast(@alignCast(raw_ctx));
@@ -147,11 +145,11 @@ pub const Proxy = struct {
             }
         };
 
-        try self.conn.registerSignalHandler(
-            self.interface,
-            member,
-            Wrapper.handle,
-            @ptrCast(@alignCast(@constCast(ctx))),
-        );
+        try self.conn.subscribe(.{
+            .type = .Signal,
+            .path = .{ .exact = self.path },
+            .interface = self.interface,
+            .member = member,
+        }, Wrapper.handle, @ptrCast(@alignCast(@constCast(ctx))));
     }
 };

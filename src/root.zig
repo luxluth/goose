@@ -23,8 +23,10 @@ pub const BusType = @import("connection.zig").BusType;
 pub const Backend = @import("connection.zig").Backend;
 pub const RequestNameFlags = @import("connection.zig").RequestNameFlags;
 pub const RequestNameReply = @import("connection.zig").RequestNameReply;
+pub const MatchRule = @import("match_rule.zig").MatchRule;
 pub const SignalHandler = @import("common.zig").SignalHandler;
 
 test {
     std.testing.refAllDecls(@This());
+    _ = @import("match_rule.zig");
 }

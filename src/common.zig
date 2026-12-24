@@ -1,12 +1,14 @@
 const std = @import("std");
 const core = @import("core.zig");
+const MatchRule = @import("match_rule.zig").MatchRule;
 // Circular dependency handled by Zig lazy evaluation of pointers/structs
 const Connection = @import("connection.zig").Connection;
 
 /// Represents a handler for a D-Bus signal.
 pub const SignalHandler = struct {
-    interface: []const u8,
-    member: []const u8,
+    /// Owns the memory `rule` points to.
+    arena: std.heap.ArenaAllocator,
+    rule: MatchRule,
     callback: *const fn (ctx: ?*anyopaque, msg: core.Message) void,
     ctx: ?*anyopaque,
 };

@@ -132,6 +132,20 @@ var count: u32 = 0;
 try p.connectSignal(@Tuple(&[_]type{GStr}), "MySignal", &count, onSignal);
 ```
 
+Only signals emitted from the proxy's object path are delivered. To listen on any path, or to filter on anything else a D-Bus match rule supports, use `conn.subscribe` with a `goose.MatchRule`:
+
+```zig
+fn onMessage(ctx: ?*anyopaque, msg: goose.core.Message) void { ... }
+
+try conn.subscribe(.{
+    .interface = "org.freedesktop.DBus",
+    .member = "NameOwnerChanged",
+    .arg0_namespace = "org.example",
+}, onMessage, &context);
+```
+
+A rule can also be turned into its string form with `rule.comptimeString()` or `rule.allocString(allocator)`.
+
 _Generated proxy code creates `connect<signalName>` function automatically with the right type for you._
 
 ### Exporting an Object
