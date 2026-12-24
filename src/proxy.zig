@@ -120,6 +120,7 @@ pub const Proxy = struct {
 
     /// Subscribes to a D-Bus signal on this proxy's interface and registers a typed callback.
     /// `SignalArgs` must be a tuple representing the signal's argument types (e.g. `@Tuple(&[_]type{ GStr, u32 })`).
+    /// NOTE: The arguments are only valid for the duration of the callback; copy anything that must outlive it.
     pub fn connectSignal(
         self: Proxy,
         comptime SignalArgs: type,
@@ -137,7 +138,11 @@ pub const Proxy = struct {
                 var arena = std.heap.ArenaAllocator.init(msg.allocator orelse return);
                 defer arena.deinit();
                 var dec = BodyDecoder.fromMessage(arena.allocator(), msg);
-                const args = dec.decode(SignalArgs) catch return;
+                // Variants holding containers can't be borrowed, so deep-copy into the arena.
+                const args = dec.decodeAlloc(SignalArgs) catch |err| {
+                    log.err("Failed to decode signal '{s}': {}", .{ msg.header.getMember() orelse "?", err });
+                    return;
+                };
                 callback(typed_ctx, args);
             }
         };
