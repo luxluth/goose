@@ -36,6 +36,25 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("test-app", "Run the test app");
     run_step.dependOn(&run_cmd.step);
 
+    const file_chooser_exe = b.addExecutable(.{
+        .name = "external-file_chooser",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/tests/file_chooser.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "goose", .module = mod },
+            },
+        }),
+    });
+
+    const run_file_chooser_cmd = b.addRunArtifact(file_chooser_exe);
+    run_file_chooser_cmd.step.dependOn(b.getInstallStep());
+    run_file_chooser_cmd.addPassthruArgs();
+
+    const run_file_chooser_step = b.step("fc", "Run file chooser");
+    run_file_chooser_step.dependOn(&run_file_chooser_cmd.step);
+
     const playground_exe = b.addExecutable(.{
         .name = "goose-playground",
         .root_module = b.createModule(.{
