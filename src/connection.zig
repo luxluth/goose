@@ -531,38 +531,40 @@ pub const Connection = struct {
             return error.NoValidAddressFound;
         }
 
-        const reader_buf = try allocator.alloc(u8, 4096 * 10);
-        errdefer allocator.free(reader_buf);
+        // These errdefers only cover building the struct: past this block `conn` owns
+        // the buffer and the socket, and `close` releases them.
+        var conn = blk: {
+            const reader_buf = try allocator.alloc(u8, 4096 * 10);
+            errdefer allocator.free(reader_buf);
 
-        const socket = try unix_addr.connect(io);
+            const socket = try unix_addr.connect(io);
+            errdefer socket.close(io);
 
-        var conn = Connection{
-            .backend = backend,
-            .supports_unix_fd = false,
-            .__inner_sock = socket,
-            .__allocator = allocator,
-            .__reader_buf = reader_buf,
-            .io = io,
-            .serial_counter = .init(1),
-            .write_mutex = .init,
-            .pending_calls = .init(allocator, io),
-            .dispatch_queue = .init(allocator, io),
-            .worker_init_mutex = .init,
-            .worker_thread = null,
-            .dispatch_thread = null,
-            .is_running = .init(false),
-            .serve_futex = .init(0),
-            .signal_handlers = try .initCapacity(allocator, 0),
-            .registered_interfaces = try .initCapacity(allocator, 0),
-            .__reader = try SocketReader.init(socket.socket.handle, allocator, io, reader_buf),
+            break :blk Connection{
+                .backend = backend,
+                .supports_unix_fd = false,
+                .__inner_sock = socket,
+                .__allocator = allocator,
+                .__reader_buf = reader_buf,
+                .io = io,
+                .serial_counter = .init(1),
+                .write_mutex = .init,
+                .pending_calls = .init(allocator, io),
+                .dispatch_queue = .init(allocator, io),
+                .worker_init_mutex = .init,
+                .worker_thread = null,
+                .dispatch_thread = null,
+                .is_running = .init(false),
+                .serve_futex = .init(0),
+                .signal_handlers = try .initCapacity(allocator, 0),
+                .registered_interfaces = try .initCapacity(allocator, 0),
+                .__reader = try SocketReader.init(socket.socket.handle, allocator, io, reader_buf),
+            };
         };
+        errdefer conn.close();
 
         try conn.auth();
-
-        conn.sayHello() catch |err| {
-            conn.close();
-            return err;
-        };
+        try conn.sayHello();
 
         conn.is_initialized = true;
         conn.is_running.store(true, .release);
