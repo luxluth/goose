@@ -6,6 +6,8 @@ const BodyEncoder = message.BodyEncoder;
 const BodyDecoder = message.BodyDecoder;
 const GStr = core.value.GStr;
 
+const log = std.log.scoped(.goose);
+
 /// Result of a D-Bus method call.
 /// Owns the reply message and provides methods to decode its body.
 pub const MethodResult = struct {
@@ -79,7 +81,7 @@ pub const Proxy = struct {
             const err_name = reply.getErrorName() orelse "UnknownError";
             var decoder = BodyDecoder.fromMessage(self.conn.__allocator, reply);
             const err_msg = decoder.decode(GStr) catch GStr.new("(no error message)");
-            std.debug.print("[goose] DBus Error: {s}: {s}\n", .{ err_name, err_msg.s });
+            log.err("DBus Error: {s}: {s}\n", .{ err_name, err_msg.s });
             self.conn.freeMessage(@constCast(&reply));
             return error.RemoteError;
         }

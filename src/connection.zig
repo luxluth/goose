@@ -11,6 +11,8 @@ const GStr = core.value.GStr;
 const GVariant = core.value.GVariant;
 const DBusWriter = core.value.DBusWriter;
 
+const log = std.log.scoped(.goose);
+
 pub const CallState = enum(u32) {
     pending = 0,
     completed = 1,
@@ -672,7 +674,7 @@ pub const Connection = struct {
         if (response.header.message_type == .Error) {
             for (response.header.header_fields) |f| {
                 if (f.code == .ErrorName) {
-                    std.debug.print("[goose] RequestName failed with ErrorName: {s}\n", .{f.value.ErrorName});
+                    log.err("RequestName failed with ErrorName: {s}\n", .{f.value.ErrorName});
                 }
             }
             return error.RequestNameFailed;
@@ -792,7 +794,7 @@ pub const Connection = struct {
         if (dst) |d| {
             try reply_fields.append(self.__allocator, .{ .code = .Destination, .value = .{ .Destination = try self.__allocator.dupeSentinel(u8, d, 0) } });
         } else {
-            std.debug.print("WARN: No Sender in request, reply has no Destination!\n", .{});
+            log.warn("No Sender in request, reply has no Destination!\n", .{});
         }
         try reply_fields.append(self.__allocator, .{ .code = .Signature, .value = .{ .Signature = try self.__allocator.dupeSentinel(u8, enc.signature(), 0) } });
 
@@ -831,7 +833,7 @@ pub const Connection = struct {
         if (dst) |d| {
             try reply_fields.append(self.__allocator, .{ .code = .Destination, .value = .{ .Destination = try self.__allocator.dupeSentinel(u8, d, 0) } });
         } else {
-            std.debug.print("WARN: No Sender in request, reply has no Destination!\n", .{});
+            log.warn("No Sender in request, reply has no Destination!\n", .{});
         }
         try reply_fields.append(self.__allocator, .{ .code = .Signature, .value = .{ .Signature = try self.__allocator.dupeSentinel(u8, enc.signature(), 0) } });
         if (fds.len > 0) {
@@ -875,7 +877,7 @@ pub const Connection = struct {
         if (dst) |d| {
             try reply_fields.append(self.__allocator, .{ .code = .Destination, .value = .{ .Destination = try self.__allocator.dupeSentinel(u8, d, 0) } });
         } else {
-            std.debug.print("WARN: No Sender in request, error reply has no Destination!\n", .{});
+            log.warn("No Sender in request, error reply has no Destination!\n", .{});
         }
 
         var encoder = try message.BodyEncoder.encode(self.__allocator, GStr.new(error_msg));
@@ -1245,7 +1247,7 @@ pub const Connection = struct {
         while (self.is_running.load(.acquire)) {
             const msg = self.readNextMessage() catch |err| {
                 if (!self.is_running.load(.acquire)) break;
-                std.debug.print("workerLoop read error: {}\n", .{err});
+                log.err("workerLoop read error: {}\n", .{err});
                 break;
             };
 
@@ -1271,7 +1273,7 @@ pub const Connection = struct {
                 }
             } else {
                 self.dispatch_queue.push(msg) catch |push_err| {
-                    std.debug.print("workerLoop push error: {}\n", .{push_err});
+                    log.err("workerLoop push error: {}\n", .{push_err});
                     self.freeMessage(@constCast(&msg));
                 };
             }
@@ -1389,7 +1391,7 @@ pub const Connection = struct {
                     // Unknown field, cannot safely skip without parsing signature.
                     // For now, assume it consumes nothing more or panic?
                     // We risk desync here.
-                    std.debug.print("WARN: Unknown Header Field Code {d}\n", .{code_u8});
+                    log.err("Unknown Header Field Code {d}\n", .{code_u8});
                     return error.UnknownHeaderField;
                 },
             }
