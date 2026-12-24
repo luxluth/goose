@@ -386,5 +386,54 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("PASS: Every rule matched its own signal, and invalid rules were refused.\n", .{});
     }
 
+    std.debug.print("\n=== Test 7: Typed Subscriptions ===\n", .{});
+    {
+        var conn = try Connection.init(allocator, .Session, init.io, init.environ_map);
+        defer conn.close();
+
+        const Args = @Tuple(&[_]type{ u32, GStr });
+        const Tracker = struct {
+            good: u32 = 0,
+            failure: ?anyerror = null,
+            calls: std.atomic.Value(u32) = .init(0),
+
+            fn callback(self: *@This(), args: anyerror!Args) void {
+                defer _ = self.calls.fetchAdd(1, .release);
+                const number, const string = args catch |err| {
+                    self.failure = err;
+                    return;
+                };
+                if (number == 7 and std.mem.eql(u8, string.s, "seven")) self.good += 1;
+            }
+        };
+
+        const iface = "dev.goose.test.TypedSignals";
+        var tracker: Tracker = .{};
+        try conn.subscribeTyped(.{ .interface = iface }, Args, &tracker, Tracker.callback);
+
+        var good = goose.signal("Good", Args);
+        good.interface = iface;
+        good.path = "/dev/goose/test/Typed";
+        try good.trigger(&conn, .{ 7, GStr.new("seven") });
+
+        var bad = goose.signal("Bad", GStr);
+        bad.interface = iface;
+        bad.path = "/dev/goose/test/Typed";
+        try bad.trigger(&conn, GStr.new("not a number"));
+
+        var attempts: usize = 0;
+        while (tracker.calls.load(.acquire) < 2 and attempts < 100) : (attempts += 1) {
+            var req = std.os.linux.timespec{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
+            _ = std.os.linux.nanosleep(&req, null);
+        }
+
+        const calls = tracker.calls.load(.acquire);
+        if (calls != 2 or tracker.good != 1 or tracker.failure == null) {
+            std.debug.print("FAIL: calls={d} good={d} failure={?}\n", .{ calls, tracker.good, tracker.failure });
+            return error.TypedSubscriptionFailed;
+        }
+        std.debug.print("PASS: Arguments were decoded, and a mismatch was reported to the callback.\n", .{});
+    }
+
     std.debug.print("\nAll concurrency and lifecycle tests passed!\n", .{});
 }

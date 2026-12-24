@@ -1262,6 +1262,36 @@ pub const Connection = struct {
         try self.addSignalHandler(signal_rule, callback, ctx);
     }
 
+    /// Like `subscribe`, but decodes the signal's arguments before calling `callback`.
+    /// `SignalArgs` must be a tuple representing the signal's argument types (e.g. `@Tuple(&[_]type{ GStr, u32 })`).
+    /// `ctx` must be a pointer. If a signal matches `rule` but its arguments can't be decoded as
+    /// `SignalArgs`, the failure is logged and `callback` receives the error.
+    /// NOTE: The arguments are only valid for the duration of the callback; copy anything that must outlive it.
+    pub fn subscribeTyped(
+        self: *Connection,
+        rule: MatchRule,
+        comptime SignalArgs: type,
+        ctx: anytype,
+        comptime callback: fn (@TypeOf(ctx), anyerror!SignalArgs) void,
+    ) !void {
+        const Wrapper = struct {
+            fn handle(raw_ctx: ?*anyopaque, msg: core.Message) void {
+                const typed_ctx: @TypeOf(ctx) = @ptrCast(@alignCast(raw_ctx));
+                // Received messages always carry the connection's allocator.
+                var arena: std.heap.ArenaAllocator = .init(msg.allocator.?);
+                defer arena.deinit();
+                var dec: message.BodyDecoder = .fromMessage(arena.allocator(), msg);
+                // Variants holding containers can't be borrowed, so deep-copy into the arena.
+                const args = dec.decodeAlloc(SignalArgs);
+                if (args) |_| {} else |err| {
+                    log.err("Failed to decode signal '{s}': {}", .{ msg.header.getMember() orelse "?", err });
+                }
+                callback(typed_ctx, args);
+            }
+        };
+        try self.subscribe(rule, Wrapper.handle, @ptrCast(@alignCast(@constCast(ctx))));
+    }
+
     /// Registers a callback for a specific D-Bus signal, whatever object path it comes from.
     /// This doesn't ask the bus for the signal: use it with `addMatch`, or use `subscribe` to do both.
     pub fn registerSignalHandler(self: *Connection, interface: []const u8, member: []const u8, callback: *const fn (ctx: ?*anyopaque, msg: core.Message) void, ctx: ?*anyopaque) !void {

@@ -120,7 +120,7 @@ pub const Proxy = struct {
 
     /// Subscribes to a D-Bus signal on this proxy's interface and registers a typed callback.
     /// Only signals emitted from this proxy's object path are delivered. To listen on any path,
-    /// or to filter on anything else, use `Connection.subscribe`.
+    /// to filter on anything else, or to handle decoding errors, use `Connection.subscribeTyped`.
     /// `SignalArgs` must be a tuple representing the signal's argument types (e.g. `@Tuple(&[_]type{ GStr, u32 })`).
     /// NOTE: The arguments are only valid for the duration of the callback; copy anything that must outlive it.
     pub fn connectSignal(
@@ -131,25 +131,17 @@ pub const Proxy = struct {
         comptime callback: fn (@TypeOf(ctx), SignalArgs) void,
     ) !void {
         const Wrapper = struct {
-            fn handle(raw_ctx: ?*anyopaque, msg: core.Message) void {
-                const typed_ctx: @TypeOf(ctx) = @ptrCast(@alignCast(raw_ctx));
-                var arena = std.heap.ArenaAllocator.init(msg.allocator orelse return);
-                defer arena.deinit();
-                var dec = BodyDecoder.fromMessage(arena.allocator(), msg);
-                // Variants holding containers can't be borrowed, so deep-copy into the arena.
-                const args = dec.decodeAlloc(SignalArgs) catch |err| {
-                    log.err("Failed to decode signal '{s}': {}", .{ msg.header.getMember() orelse "?", err });
-                    return;
-                };
-                callback(typed_ctx, args);
+            fn handle(typed_ctx: @TypeOf(ctx), args: anyerror!SignalArgs) void {
+                // subscribeTyped has already logged the error.
+                callback(typed_ctx, args catch return);
             }
         };
 
-        try self.conn.subscribe(.{
+        try self.conn.subscribeTyped(.{
             .type = .Signal,
             .path = .{ .exact = self.path },
             .interface = self.interface,
             .member = member,
-        }, Wrapper.handle, @ptrCast(@alignCast(@constCast(ctx))));
+        }, SignalArgs, ctx, Wrapper.handle);
     }
 };

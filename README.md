@@ -132,17 +132,24 @@ var count: u32 = 0;
 try p.connectSignal(@Tuple(&[_]type{GStr}), "MySignal", &count, onSignal);
 ```
 
-Only signals emitted from the proxy's object path are delivered. To listen on any path, or to filter on anything else a D-Bus match rule supports, use `conn.subscribe` with a `goose.MatchRule`:
+Only signals emitted from the proxy's object path are delivered. To listen on any path, or to filter on anything else a D-Bus match rule supports, use `conn.subscribeTyped` with a `goose.MatchRule`:
 
 ```zig
-fn onMessage(ctx: ?*anyopaque, msg: goose.core.Message) void { ... }
+const Args = @Tuple(&[_]type{ GStr, GStr, GStr });
 
-try conn.subscribe(.{
+fn onOwnerChanged(ctx: *u32, args: anyerror!Args) void {
+    const name, const old_owner, const new_owner = args catch return;
+    ...
+}
+
+try conn.subscribeTyped(.{
     .interface = "org.freedesktop.DBus",
     .member = "NameOwnerChanged",
     .arg0_namespace = "org.example",
-}, onMessage, &context);
+}, Args, &count, onOwnerChanged);
 ```
+
+The callback receives an error if the signal's arguments don't have the expected types. To get the raw message instead, use `conn.subscribe`.
 
 A rule can also be turned into its string form with `rule.comptimeString()` or `rule.allocString(allocator)`.
 
