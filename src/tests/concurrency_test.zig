@@ -222,8 +222,9 @@ pub fn main(init: std.process.Init) !void {
 
         const SignalTracker = struct {
             last_seq: u32 = 0,
-            count: u32 = 0,
             in_order: bool = true,
+            /// Updated last, so the other fields can be read once it has reached the expected value.
+            count: std.atomic.Value(u32) = .init(0),
 
             fn callback(ctx_ptr: ?*anyopaque, msg: goose.core.Message) void {
                 const self: *@This() = @ptrCast(@alignCast(ctx_ptr.?));
@@ -233,7 +234,7 @@ pub fn main(init: std.process.Init) !void {
                     self.in_order = false;
                 }
                 self.last_seq = seq;
-                self.count += 1;
+                _ = self.count.fetchAdd(1, .release);
             }
         };
 
@@ -265,20 +266,21 @@ pub fn main(init: std.process.Init) !void {
 
         // Wait up to 1 second for all signals to be processed by dispatchLoop
         var attempts: usize = 0;
-        while (tracker.count < total_signals and attempts < 100) : (attempts += 1) {
+        while (tracker.count.load(.acquire) < total_signals and attempts < 100) : (attempts += 1) {
             var req = std.os.linux.timespec{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
             _ = std.os.linux.nanosleep(&req, null);
         }
 
-        if (tracker.count != total_signals) {
-            std.debug.print("FAIL: Expected {d} signals, got {d}\n", .{ total_signals, tracker.count });
+        const count = tracker.count.load(.acquire);
+        if (count != total_signals) {
+            std.debug.print("FAIL: Expected {d} signals, got {d}\n", .{ total_signals, count });
             return error.SignalCountMismatch;
         }
         if (!tracker.in_order) {
             std.debug.print("FAIL: Signals were received out of order!\n", .{});
             return error.SignalsOutOfOrder;
         }
-        std.debug.print("PASS: Received {d}/{d} signals strictly in sequence.\n", .{ tracker.count, total_signals });
+        std.debug.print("PASS: Received {d}/{d} signals strictly in sequence.\n", .{ count, total_signals });
     }
 
     std.debug.print("\n=== Test 4: Single-Threaded Poll Backend ===\n", .{});
