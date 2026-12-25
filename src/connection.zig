@@ -299,6 +299,8 @@ pub const Connection = struct {
     worker_init_mutex: std.Io.Mutex = .init,
     worker_thread: ?std.Thread = null,
     dispatch_thread: ?std.Thread = null,
+    /// Set once both threads are started, so that this can be checked without `worker_init_mutex`.
+    workers_started: std.atomic.Value(bool) = .init(false),
     is_running: std.atomic.Value(bool),
     serve_futex: std.atomic.Value(u32),
     is_initialized: bool = false,
@@ -919,10 +921,10 @@ pub const Connection = struct {
     pub fn ensureWorkersStarted(self: *Connection) !void {
         if (comptime !builtin.single_threaded) {
             if (self.backend != .threaded) return;
-            if (self.worker_thread != null) return;
+            if (self.workers_started.load(.acquire)) return;
             self.worker_init_mutex.lockUncancelable(self.io);
             defer self.worker_init_mutex.unlock(self.io);
-            if (self.worker_thread == null) {
+            if (!self.workers_started.load(.monotonic)) {
                 self.is_running.store(true, .release);
                 const dt = try std.Thread.spawn(.{}, dispatchLoop, .{self});
                 errdefer {
@@ -930,10 +932,11 @@ pub const Connection = struct {
                     self.dispatch_queue.wakeAll();
                     dt.join();
                 }
-                self.dispatch_thread = dt;
 
                 const wt = try std.Thread.spawn(.{}, workerLoop, .{self});
+                self.dispatch_thread = dt;
                 self.worker_thread = wt;
+                self.workers_started.store(true, .release);
             }
         }
     }
