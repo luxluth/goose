@@ -561,5 +561,51 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("PASS: Subscriptions ended cleanly with the {t} backend, including from callbacks.\n", .{backend});
     }
 
+    std.debug.print("\n=== Test 9: Closing While a Callback Makes Calls ===\n", .{});
+    {
+        const Caller = struct {
+            conn: *Connection,
+            started: std.atomic.Value(bool) = .init(false),
+
+            /// Makes calls until the connection is closed.
+            fn callback(self: *@This(), _: anyerror!@Tuple(&[_]type{u32})) void {
+                while (true) {
+                    var reply = self.conn.methodCall(
+                        "org.freedesktop.DBus",
+                        "/org/freedesktop/DBus",
+                        "org.freedesktop.DBus",
+                        "GetId",
+                        null,
+                        &.{},
+                    ) catch return;
+                    self.conn.freeMessage(&reply);
+                    self.started.store(true, .release);
+                }
+            }
+        };
+
+        const iface = "dev.goose.test.CloseInCallback";
+        for (0..50) |_| {
+            var conn = try Connection.init(allocator, .Session, init.io, init.environ_map);
+            defer conn.close();
+
+            var caller: Caller = .{ .conn = &conn };
+            _ = try conn.subscribeTyped(.{ .interface = iface }, @Tuple(&[_]type{u32}), &caller, Caller.callback);
+
+            var sig = goose.signal("Go", u32);
+            sig.interface = iface;
+            sig.path = "/dev/goose/test/CloseInCallback";
+            try sig.trigger(&conn, 1);
+
+            var attempts: usize = 0;
+            while (!caller.started.load(.acquire)) : (attempts += 1) {
+                if (attempts == 1000) return error.Timeout;
+                var req = std.os.linux.timespec{ .sec = 0, .nsec = std.time.ns_per_ms };
+                _ = std.os.linux.nanosleep(&req, null);
+            }
+        }
+        std.debug.print("PASS: close() stopped the callback and returned.\n", .{});
+    }
+
     std.debug.print("\nAll concurrency and lifecycle tests passed!\n", .{});
 }

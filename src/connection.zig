@@ -417,7 +417,7 @@ pub const Connection = struct {
             iov[0].base = bytes.ptr + sent_total;
             iov[0].len = bytes.len - sent_total;
 
-            const rc = std.posix.system.sendmsg(self.getFd(), &msg, 0);
+            const rc = std.posix.system.sendmsg(self.getFd(), &msg, std.posix.MSG.NOSIGNAL);
             const err = std.posix.errno(rc);
             if (err != .SUCCESS) {
                 if (err == .INTR) continue;
@@ -617,23 +617,26 @@ pub const Connection = struct {
 
     /// This function closes the underlying socket and terminates background threads.
     pub fn close(self: *Connection) void {
+        // Another thread may be starting the workers. The lock can't be held while joining them,
+        // as they may need it themselves.
+        self.worker_init_mutex.lockUncancelable(self.io);
         self.is_running.store(false, .release);
+        const threads = [_]?std.Thread{ self.worker_thread, self.dispatch_thread };
+        self.worker_thread = null;
+        self.dispatch_thread = null;
+        self.worker_init_mutex.unlock(self.io);
+
         self.dispatch_queue.wakeAll();
 
-        self.__inner_sock.shutdown(self.io, .recv) catch {};
-        self.__inner_sock.close(self.io);
+        // This makes reads and writes in progress on other threads return. The descriptor is only
+        // closed once these threads are done, as its number could be reused while they still use it.
+        self.__inner_sock.shutdown(self.io, .both) catch {};
 
         if (comptime !builtin.single_threaded) {
-            if (self.worker_thread) |thread| {
-                thread.join();
-                self.worker_thread = null;
-            }
-
-            if (self.dispatch_thread) |thread| {
-                thread.join();
-                self.dispatch_thread = null;
-            }
+            for (threads) |thread| if (thread) |t| t.join();
         }
+
+        self.__inner_sock.close(self.io);
 
         self.serve_futex.store(1, .release);
         self.io.futexWake(u32, &self.serve_futex.raw, std.math.maxInt(u32));
@@ -1650,9 +1653,15 @@ pub const Connection = struct {
             try self.ensureWorkersStarted();
         }
 
+        // Once stopped, the worker has woken the pending calls for the last time, or is about to:
+        // a call added after that would wait forever.
+        if (self.workers_started.load(.acquire) and !self.is_running.load(.acquire)) {
+            return error.ConnectionClosed;
+        }
+
         try self.writeMessageBytesWithFds(data, fds);
 
-        if (self.backend == .poll or self.worker_thread == null) {
+        if (self.backend == .poll or !self.workers_started.load(.acquire)) {
             while (true) {
                 if (pending.reply) |r| {
                     return r;
