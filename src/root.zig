@@ -24,6 +24,7 @@ pub const Backend = @import("connection.zig").Backend;
 pub const RequestNameFlags = @import("connection.zig").RequestNameFlags;
 pub const RequestNameReply = @import("connection.zig").RequestNameReply;
 pub const MatchRule = @import("match_rule.zig").MatchRule;
+pub const Subscription = @import("common.zig").Subscription;
 pub const SignalHandler = @import("common.zig").SignalHandler;
 
 test {

@@ -4,8 +4,17 @@ const MatchRule = @import("match_rule.zig").MatchRule;
 // Circular dependency handled by Zig lazy evaluation of pointers/structs
 const Connection = @import("connection.zig").Connection;
 
+/// Identifies a subscription made with `Connection.subscribe` or `Connection.subscribeTyped`.
+pub const Subscription = struct {
+    /// Never reused by the connection.
+    id: u64,
+};
+
 /// Represents a handler for a D-Bus signal.
 pub const SignalHandler = struct {
+    id: u64,
+    /// Set when unsubscribed while signals are being dispatched; freed once that's done.
+    removed: bool = false,
     /// Owns the memory `rule` points to.
     arena: std.heap.ArenaAllocator,
     rule: MatchRule,

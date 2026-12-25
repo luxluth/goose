@@ -14,6 +14,8 @@ const DBusWriter = core.value.DBusWriter;
 
 const log = std.log.scoped(.goose);
 
+const no_thread = std.math.maxInt(std.Thread.Id);
+
 pub const CallState = enum(u32) {
     pending = 0,
     completed = 1,
@@ -302,7 +304,13 @@ pub const Connection = struct {
     is_initialized: bool = false,
     /// The unique name (e.g. ":1.42") assigned to this connection by the bus.
     unique_name: [:0]const u8 = "",
+    /// Held while callbacks run. Use `lockSignalHandlers`, which lets callbacks take it again.
     signal_handlers_mutex: std.Io.Mutex = .init,
+    /// The thread holding `signal_handlers_mutex`, or `no_thread`.
+    signal_handlers_owner: std.atomic.Value(std.Thread.Id) = .init(no_thread),
+    /// How many signal dispatches are in progress: a callback can cause another one with the poll backend.
+    signal_dispatch_depth: u32 = 0,
+    next_subscription_id: u64 = 0,
     signal_handlers: std.ArrayList(common.SignalHandler),
     registered_interfaces: std.ArrayList(common.InterfaceWrapper),
 
@@ -956,10 +964,21 @@ pub const Connection = struct {
         defer self.freeMessage(@constCast(&msg));
 
         if (msg.header.message_type == .Signal) {
-            self.signal_handlers_mutex.lockUncancelable(self.io);
-            defer self.signal_handlers_mutex.unlock(self.io);
-            for (self.signal_handlers.items) |handler| {
-                if (handler.rule.matches(msg)) {
+            const locked = self.lockSignalHandlers();
+            defer if (locked) self.unlockSignalHandlers();
+
+            self.signal_dispatch_depth += 1;
+            defer {
+                self.signal_dispatch_depth -= 1;
+                self.freeRemovedSignalHandlers();
+            }
+
+            // Callbacks can add handlers, which moves the list: index it again each time.
+            // The handlers they add don't get this signal.
+            const count = self.signal_handlers.items.len;
+            for (0..count) |i| {
+                const handler = self.signal_handlers.items[i];
+                if (!handler.removed and handler.rule.matches(msg)) {
                     handler.callback(handler.ctx, msg);
                 }
             }
@@ -1162,6 +1181,25 @@ pub const Connection = struct {
         }
     }
 
+    /// Removes a match rule added with `addMatch`. If it was added several times, only one is removed.
+    pub fn removeMatch(self: *Connection, match: [:0]const u8) !void {
+        var encoder = try message.BodyEncoder.encode(self.__allocator, GStr.new(match));
+        defer encoder.deinit();
+        var reply = try self.methodCall(
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "RemoveMatch",
+            encoder.signature(),
+            encoder.body(),
+        );
+        defer self.freeMessage(&reply);
+        if (reply.isError()) {
+            log.err("RemoveMatch failed for rule \"{s}\": {s}", .{ match, reply.getErrorName() orelse "unknown error" });
+            return error.RemoveMatchFailed;
+        }
+    }
+
     /// Performs a synchronous D-Bus method call.
     pub fn methodCall(
         self: *Connection,
@@ -1248,7 +1286,8 @@ pub const Connection = struct {
     /// Subscribes to the signals matching `rule`: adds the rule to the bus and calls `callback`
     /// for each signal that matches it. `rule` is copied. Its `type` can be left unset, but
     /// can't be anything other than `.Signal`.
-    pub fn subscribe(self: *Connection, rule: MatchRule, callback: *const fn (ctx: ?*anyopaque, msg: core.Message) void, ctx: ?*anyopaque) !void {
+    /// The subscription lasts until `unsubscribe` is called or the connection is closed.
+    pub fn subscribe(self: *Connection, rule: MatchRule, callback: *const fn (ctx: ?*anyopaque, msg: core.Message) void, ctx: ?*anyopaque) !common.Subscription {
         var signal_rule = rule;
         if (rule.type) |t| {
             if (t != .Signal) return error.NotASignalRule;
@@ -1259,7 +1298,41 @@ pub const Connection = struct {
         const match = try signal_rule.allocString(self.__allocator);
         defer self.__allocator.free(match);
         try self.addMatch(match);
-        try self.addSignalHandler(signal_rule, callback, ctx);
+        errdefer self.removeMatch(match) catch {};
+        return self.addSignalHandler(signal_rule, callback, ctx);
+    }
+
+    /// Ends a subscription. Does nothing if it has already ended.
+    ///
+    /// Once this returns, the callback isn't running and won't be called again, so its context can
+    /// be freed. It can be called from a callback, including to end that callback's own subscription;
+    /// that call of the callback then still runs to its end.
+    /// From another thread, it waits for the callbacks in progress.
+    ///
+    /// If the bus can't be told to drop the match rule, this is logged and the subscription still ends.
+    pub fn unsubscribe(self: *Connection, subscription: common.Subscription) void {
+        const match = blk: {
+            const locked = self.lockSignalHandlers();
+            defer if (locked) self.unlockSignalHandlers();
+
+            const handler = for (self.signal_handlers.items) |*handler| {
+                if (handler.id == subscription.id and !handler.removed) break handler;
+            } else return;
+
+            const match = handler.rule.allocString(self.__allocator);
+            handler.removed = true;
+            self.freeRemovedSignalHandlers();
+            break :blk match;
+        } catch |err| {
+            log.err("Failed to remove the match rule of a subscription: {}", .{err});
+            return;
+        };
+        defer self.__allocator.free(match);
+
+        self.removeMatch(match) catch |err| switch (err) {
+            error.RemoveMatchFailed => {}, // already logged
+            else => log.err("Failed to remove match rule \"{s}\": {}", .{ match, err }),
+        };
     }
 
     /// Like `subscribe`, but decodes the signal's arguments before calling `callback`.
@@ -1273,7 +1346,7 @@ pub const Connection = struct {
         comptime SignalArgs: type,
         ctx: anytype,
         comptime callback: fn (@TypeOf(ctx), anyerror!SignalArgs) void,
-    ) !void {
+    ) !common.Subscription {
         const Wrapper = struct {
             fn handle(raw_ctx: ?*anyopaque, msg: core.Message) void {
                 const typed_ctx: @TypeOf(ctx) = @ptrCast(@alignCast(raw_ctx));
@@ -1289,28 +1362,61 @@ pub const Connection = struct {
                 callback(typed_ctx, args);
             }
         };
-        try self.subscribe(rule, Wrapper.handle, @ptrCast(@alignCast(@constCast(ctx))));
+        return self.subscribe(rule, Wrapper.handle, @ptrCast(@alignCast(@constCast(ctx))));
     }
 
     /// Registers a callback for a specific D-Bus signal, whatever object path it comes from.
     /// This doesn't ask the bus for the signal: use it with `addMatch`, or use `subscribe` to do both.
     pub fn registerSignalHandler(self: *Connection, interface: []const u8, member: []const u8, callback: *const fn (ctx: ?*anyopaque, msg: core.Message) void, ctx: ?*anyopaque) !void {
-        return self.addSignalHandler(.{ .type = .Signal, .interface = interface, .member = member }, callback, ctx);
+        _ = try self.addSignalHandler(.{ .type = .Signal, .interface = interface, .member = member }, callback, ctx);
     }
 
-    fn addSignalHandler(self: *Connection, rule: MatchRule, callback: *const fn (ctx: ?*anyopaque, msg: core.Message) void, ctx: ?*anyopaque) !void {
+    /// Returns false if this thread already holds the lock, i.e. when called from a signal callback.
+    /// `unlockSignalHandlers` must only be called if this returned true.
+    fn lockSignalHandlers(self: *Connection) bool {
+        const current = std.Thread.getCurrentId();
+        if (self.signal_handlers_owner.load(.monotonic) == current) return false;
+        self.signal_handlers_mutex.lockUncancelable(self.io);
+        self.signal_handlers_owner.store(current, .monotonic);
+        return true;
+    }
+
+    fn unlockSignalHandlers(self: *Connection) void {
+        self.signal_handlers_owner.store(no_thread, .monotonic);
+        self.signal_handlers_mutex.unlock(self.io);
+    }
+
+    /// Frees the handlers marked as removed, unless the list is being iterated over.
+    /// The lock must be held.
+    fn freeRemovedSignalHandlers(self: *Connection) void {
+        if (self.signal_dispatch_depth > 0) return;
+        var i: usize = 0;
+        while (i < self.signal_handlers.items.len) {
+            if (self.signal_handlers.items[i].removed) {
+                var handler = self.signal_handlers.orderedRemove(i);
+                handler.arena.deinit();
+            } else i += 1;
+        }
+    }
+
+    fn addSignalHandler(self: *Connection, rule: MatchRule, callback: *const fn (ctx: ?*anyopaque, msg: core.Message) void, ctx: ?*anyopaque) !common.Subscription {
         var arena: std.heap.ArenaAllocator = .init(self.__allocator);
         errdefer arena.deinit();
         const owned_rule = try rule.dupe(arena.allocator());
 
-        self.signal_handlers_mutex.lockUncancelable(self.io);
-        defer self.signal_handlers_mutex.unlock(self.io);
+        const locked = self.lockSignalHandlers();
+        defer if (locked) self.unlockSignalHandlers();
+
+        const id = self.next_subscription_id;
         try self.signal_handlers.append(self.__allocator, .{
+            .id = id,
             .arena = arena,
             .rule = owned_rule,
             .callback = callback,
             .ctx = ctx,
         });
+        self.next_subscription_id += 1;
+        return .{ .id = id };
     }
 
     fn workerLoop(self: *Connection) void {

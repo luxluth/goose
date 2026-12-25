@@ -121,6 +121,7 @@ pub const Proxy = struct {
     /// Subscribes to a D-Bus signal on this proxy's interface and registers a typed callback.
     /// Only signals emitted from this proxy's object path are delivered. To listen on any path,
     /// to filter on anything else, or to handle decoding errors, use `Connection.subscribeTyped`.
+    /// The subscription lasts as long as the connection; `Connection.subscribeTyped` returns one that can be ended.
     /// `SignalArgs` must be a tuple representing the signal's argument types (e.g. `@Tuple(&[_]type{ GStr, u32 })`).
     /// NOTE: The arguments are only valid for the duration of the callback; copy anything that must outlive it.
     pub fn connectSignal(
@@ -137,7 +138,7 @@ pub const Proxy = struct {
             }
         };
 
-        try self.conn.subscribeTyped(.{
+        _ = try self.conn.subscribeTyped(.{
             .type = .Signal,
             .path = .{ .exact = self.path },
             .interface = self.interface,

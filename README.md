@@ -142,14 +142,17 @@ fn onOwnerChanged(ctx: *u32, args: anyerror!Args) void {
     ...
 }
 
-try conn.subscribeTyped(.{
+const subscription = try conn.subscribeTyped(.{
     .interface = "org.freedesktop.DBus",
     .member = "NameOwnerChanged",
     .arg0_namespace = "org.example",
 }, Args, &count, onOwnerChanged);
+defer conn.unsubscribe(subscription);
 ```
 
 The callback receives an error if the signal's arguments don't have the expected types. To get the raw message instead, use `conn.subscribe`.
+
+Once `conn.unsubscribe` returns, the callback won't be called again. It can also be called from inside a callback.
 
 A rule can also be turned into its string form with `rule.comptimeString()` or `rule.allocString(allocator)`.
 

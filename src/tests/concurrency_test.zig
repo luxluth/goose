@@ -31,6 +31,124 @@ fn concurrentCaller(conn: *Connection, allocator: std.mem.Allocator, expected_id
     }
 }
 
+const UnsubscribeTest = struct {
+    const iface = "dev.goose.test.Unsubscribe";
+    const Counter = std.atomic.Value(u32);
+    const Args = @Tuple(&[_]type{u32});
+
+    fn count(counter: *Counter, _: anyerror!Args) void {
+        _ = counter.fetchAdd(1, .release);
+    }
+
+    fn countRaw(ctx: ?*anyopaque, _: goose.core.Message) void {
+        const counter: *Counter = @ptrCast(@alignCast(ctx.?));
+        _ = counter.fetchAdd(1, .release);
+    }
+
+    /// Ends its own subscription and another one, and starts a new one, from its callback.
+    const OneShot = struct {
+        conn: *Connection,
+        own: goose.Subscription = undefined,
+        other: goose.Subscription = undefined,
+        calls: Counter = .init(0),
+        other_calls: Counter = .init(0),
+        added_calls: Counter = .init(0),
+        failed: bool = false,
+
+        fn callback(self: *OneShot, _: anyerror!Args) void {
+            _ = self.calls.fetchAdd(1, .release);
+            self.conn.unsubscribe(self.own);
+            self.conn.unsubscribe(self.other);
+            _ = self.conn.subscribeTyped(.{ .interface = iface, .member = "Once" }, Args, &self.added_calls, count) catch {
+                self.failed = true;
+            };
+        }
+    };
+
+    fn emit(conn: *Connection, member: [:0]const u8) !void {
+        var sig = goose.signal(member, u32);
+        sig.interface = iface;
+        sig.path = "/dev/goose/test/Unsubscribe";
+        try sig.trigger(conn, 1);
+    }
+
+    /// Emits "Done" and waits for it, so that everything emitted before has been dispatched.
+    fn flush(conn: *Connection, done: *Counter) !void {
+        const target = done.load(.acquire) + 1;
+        try emit(conn, "Done");
+        for (0..200) |_| {
+            if (conn.backend == .poll) while (try conn.dispatch()) {};
+            if (done.load(.acquire) >= target) return;
+            var req = std.os.linux.timespec{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
+            _ = std.os.linux.nanosleep(&req, null);
+        }
+        return error.Timeout;
+    }
+
+    fn expect(what: []const u8, counter: *Counter, expected: u32) !void {
+        const actual = counter.load(.acquire);
+        if (actual == expected) return;
+        std.debug.print("FAIL: {s}: expected {d} calls, got {d}\n", .{ what, expected, actual });
+        return error.UnsubscribeFailed;
+    }
+
+    fn run(conn: *Connection) !void {
+        var done: Counter = .init(0);
+        _ = try conn.subscribeTyped(.{ .interface = iface, .member = "Done" }, Args, &done, count);
+
+        // Two identical rules: ending one subscription must not affect the other.
+        const rule: goose.MatchRule = .{ .interface = iface, .member = "Twice" };
+        var first: Counter = .init(0);
+        var second: Counter = .init(0);
+        // Has no rule of its own, so it shows what the bus still sends.
+        var received: Counter = .init(0);
+        const first_sub = try conn.subscribeTyped(rule, Args, &first, count);
+        const second_sub = try conn.subscribeTyped(rule, Args, &second, count);
+        try conn.registerSignalHandler(iface, "Twice", countRaw, &received);
+
+        try emit(conn, "Twice");
+        try flush(conn, &done);
+        conn.unsubscribe(first_sub);
+        try emit(conn, "Twice");
+        try flush(conn, &done);
+        conn.unsubscribe(second_sub);
+        conn.unsubscribe(second_sub); // does nothing
+        try emit(conn, "Twice");
+        try flush(conn, &done);
+
+        try expect("first subscription", &first, 1);
+        try expect("second subscription", &second, 2);
+        try expect("signals sent by the bus", &received, 2);
+
+        var one_shot: OneShot = .{ .conn = conn };
+        const once: goose.MatchRule = .{ .interface = iface, .member = "Once" };
+        one_shot.own = try conn.subscribeTyped(once, Args, &one_shot, OneShot.callback);
+        one_shot.other = try conn.subscribeTyped(once, Args, &one_shot.other_calls, count);
+        const handlers = conn.signal_handlers.items.len;
+
+        try emit(conn, "Once");
+        try flush(conn, &done);
+        try emit(conn, "Once");
+        try flush(conn, &done);
+
+        if (one_shot.failed) return error.SubscribeFromCallbackFailed;
+        try expect("one-shot subscription", &one_shot.calls, 1);
+        try expect("subscription ended by another callback", &one_shot.other_calls, 0);
+        try expect("subscription added by a callback", &one_shot.added_calls, 1);
+        // Two ended, one added.
+        if (conn.signal_handlers.items.len != handlers - 1) return error.HandlersNotFreed;
+
+        // The second signal can arrive while the callback is still ending its subscription.
+        var burst: OneShot = .{ .conn = conn };
+        burst.own = try conn.subscribeTyped(.{ .interface = iface, .member = "Burst" }, Args, &burst, OneShot.callback);
+        burst.other = burst.own;
+        try emit(conn, "Burst");
+        try emit(conn, "Burst");
+        try flush(conn, &done);
+        try expect("one-shot subscription in a burst", &burst.calls, 1);
+    }
+};
+
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
 
@@ -352,7 +470,7 @@ pub fn main(init: std.process.Init) !void {
             .{ .rule = .{ .interface = iface, .sender = conn.unique_name, .member = "Last" }, .path = "/x", .arg = "" },
         };
         var counts: [cases.len]Counter = @splat(.init(0));
-        for (cases, &counts) |case, *count| try conn.subscribe(case.rule, onSignal, count);
+        for (cases, &counts) |case, *count| _ = try conn.subscribe(case.rule, onSignal, count);
 
         const names = [_][:0]const u8{ "Sig", "Sig", "Sig", "Sig", "Last" };
         for (cases, names) |case, name| {
@@ -409,7 +527,7 @@ pub fn main(init: std.process.Init) !void {
 
         const iface = "dev.goose.test.TypedSignals";
         var tracker: Tracker = .{};
-        try conn.subscribeTyped(.{ .interface = iface }, Args, &tracker, Tracker.callback);
+        _ = try conn.subscribeTyped(.{ .interface = iface }, Args, &tracker, Tracker.callback);
 
         var good = goose.signal("Good", Args);
         good.interface = iface;
@@ -433,6 +551,14 @@ pub fn main(init: std.process.Init) !void {
             return error.TypedSubscriptionFailed;
         }
         std.debug.print("PASS: Arguments were decoded, and a mismatch was reported to the callback.\n", .{});
+    }
+
+    std.debug.print("\n=== Test 8: Unsubscribing ===\n", .{});
+    for ([_]goose.Backend{ .threaded, .poll }) |backend| {
+        var conn = try Connection.initWithBackend(allocator, .Session, init.io, init.environ_map, backend);
+        defer conn.close();
+        try UnsubscribeTest.run(&conn);
+        std.debug.print("PASS: Subscriptions ended cleanly with the {t} backend, including from callbacks.\n", .{backend});
     }
 
     std.debug.print("\nAll concurrency and lifecycle tests passed!\n", .{});

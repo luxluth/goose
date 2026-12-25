@@ -53,12 +53,13 @@ pub fn main(init: std.process.Init) !void {
 
     var context: Context = .{ .io = io };
     // https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Request.html#signals
-    try conn.subscribeTyped(.{
+    const subscription = try conn.subscribeTyped(.{
         .sender = file_choose_object.dest,
         .path = .{ .exact = request_path },
         .interface = "org.freedesktop.portal.Request",
         .member = "Response",
     }, OpenFileResponse, &context, onResponse);
+    defer conn.unsubscribe(subscription);
 
     var options: std.StringHashMap(GVariant) = .init(gpa);
     defer options.deinit();
