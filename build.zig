@@ -125,6 +125,23 @@ pub fn build(b: *std.Build) void {
     const concurrency_step = b.step("test-concurrency", "Run concurrency and lifecycle tests");
     concurrency_step.dependOn(&run_concurrency.step);
 
+    const objects_exe = b.addExecutable(.{
+        .name = "goose-objects-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/tests/objects_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "goose", .module = mod },
+            },
+        }),
+    });
+
+    const run_objects = b.addRunArtifact(objects_exe);
+    run_objects.addPassthruArgs();
+    const objects_step = b.step("test-objects", "Run tests of late replies and of objects that come and go");
+    objects_step.dependOn(&run_objects.step);
+
     const fd_exe = b.addExecutable(.{
         .name = "goose-unix-fd-test",
         .root_module = b.createModule(.{

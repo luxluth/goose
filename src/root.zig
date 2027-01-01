@@ -15,6 +15,8 @@ pub const Property = dbus_types.Property;
 pub const property = dbus_types.property;
 pub const Access = dbus_types.Access;
 
+pub const Deferred = @import("deferred.zig").Deferred;
+
 pub const GUFd = core.value.GUFd;
 pub const ResolvedFd = core.value.ResolvedFd;
 

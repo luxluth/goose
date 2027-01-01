@@ -69,6 +69,8 @@ pub fn MutexMap(comptime K: type, comptime V: type) type {
             defer self.mutex.unlock(self.io);
             var it = self.map.valueIterator();
             while (it.next()) |pending_ptr| {
+                // It may have its reply already.
+                if (pending_ptr.*.state.load(.acquire) != @backingInt(CallState.pending)) continue;
                 pending_ptr.*.state.store(@backingInt(CallState.err), .release);
                 self.io.futexWake(u32, &pending_ptr.*.state.raw, 1);
             }
@@ -314,7 +316,13 @@ pub const Connection = struct {
     signal_dispatch_depth: u32 = 0,
     next_subscription_id: u64 = 0,
     signal_handlers: std.ArrayList(common.SignalHandler),
-    registered_interfaces: std.ArrayList(common.InterfaceWrapper),
+    /// Guards the exported objects, but isn't held while their methods run.
+    objects_mutex: std.Io.Mutex = .init,
+    /// Signaled when an object that another thread removes is idle.
+    objects_idle: std.Io.Condition = .init,
+    /// The thread that runs the methods of objects, or `no_thread`.
+    method_thread: std.Thread.Id = no_thread,
+    registered_interfaces: std.ArrayList(*common.InterfaceWrapper),
 
     pub fn nextSerial(self: *Connection) u32 {
         return self.serial_counter.fetchAdd(1, .monotonic);
@@ -649,9 +657,7 @@ pub const Connection = struct {
         self.signal_handlers.deinit(self.__allocator);
         if (self.unique_name.len > 0) self.__allocator.free(self.unique_name);
 
-        for (self.registered_interfaces.items) |*wrapper| {
-            wrapper.destroy(wrapper, self.__allocator);
-        }
+        for (self.registered_interfaces.items) |wrapper| self.destroyObject(wrapper);
         self.registered_interfaces.deinit(self.__allocator);
 
         self.__reader.deinit();
@@ -750,14 +756,30 @@ pub const Connection = struct {
     /// Registers an object (interface implementation) at a specific path.
     /// The struct T must have an `init` method.
     /// `bus_name`: The well-known name to request on the bus.
-    /// `path`: The object path to export this interface at.
     pub fn registerObject(self: *Connection, comptime T: type, bus_name: [:0]const u8, path: [:0]const u8, userData: anytype) !void {
         try self.requestName(bus_name);
 
         const interface_name = if (@hasDecl(T, "INTERFACE_NAME")) T.INTERFACE_NAME else if (@hasDecl(T, "REQUESTED_NAME")) T.REQUESTED_NAME else bus_name;
+        try self.addObject(T, interface_name, path, userData);
+    }
+
+    /// Like `registerObject`, but without requesting a name: for the objects that come and go, or
+    /// to have all of them in place before others can find the service by its name.
+    /// T must have an `INTERFACE_NAME`. `path` is copied.
+    ///
+    /// It can be called from a method of another object. `unregisterObject` takes it away again.
+    pub fn exportObject(self: *Connection, comptime T: type, path: [:0]const u8, userData: anytype) !void {
+        try self.addObject(T, T.INTERFACE_NAME, path, userData);
+    }
+
+    fn addObject(self: *Connection, comptime T: type, interface_name: [:0]const u8, path: [:0]const u8, userData: anytype) !void {
+        const allocator = self.__allocator;
+        const owned_path = try allocator.dupeSentinel(u8, path, 0);
+        errdefer allocator.free(owned_path);
 
         // Instantiate
-        var instance_ptr = try self.__allocator.create(T);
+        const instance_ptr = try allocator.create(T);
+        errdefer allocator.destroy(instance_ptr);
         // We assume init signature: fn init(conn: *Connection, userData: anytype) T
         instance_ptr.* = T.init(self, userData);
 
@@ -769,30 +791,110 @@ pub const Connection = struct {
             if (@typeInfo(FieldType) == .@"struct" and @hasDecl(FieldType, "__is_goose_signal")) {
                 var sig = &@field(instance_ptr, field_name);
                 sig.interface = interface_name;
-                sig.path = path;
+                sig.path = owned_path;
             }
         }
 
         // Generate Introspection XML
-        const intro_xml = try xml_generator.generateIntrospectionXml(self.__allocator, T, interface_name);
+        const intro_xml = try xml_generator.generateIntrospectionXml(allocator, T, interface_name);
+        errdefer allocator.free(intro_xml);
 
         // Create wrapper
-        const wrapper = common.InterfaceWrapper{
+        const wrapper = try allocator.create(common.InterfaceWrapper);
+        errdefer allocator.destroy(wrapper);
+        wrapper.* = .{
             .instance = @ptrCast(instance_ptr),
             .interface_name = interface_name,
-            .path = path,
+            .path = owned_path,
             .intro_xml = intro_xml,
             .destroy = struct {
                 fn destroy(w: *const common.InterfaceWrapper, alloc: std.mem.Allocator) void {
                     const self_ptr = @as(*T, @ptrCast(@alignCast(w.instance)));
                     alloc.destroy(self_ptr);
                     alloc.free(w.intro_xml);
+                    alloc.free(w.path);
                 }
             }.destroy,
             .dispatch = dispatcher.getDispatchFn(T),
         };
 
-        try self.registered_interfaces.append(self.__allocator, wrapper);
+        self.objects_mutex.lockUncancelable(self.io);
+        defer self.objects_mutex.unlock(self.io);
+        try self.registered_interfaces.append(allocator, wrapper);
+    }
+
+    /// Takes all interfaces of an object off the bus. Does nothing if there is none at `path`.
+    ///
+    /// Once this returns, none of its methods is running or will run, so what it refers to can be
+    /// freed. It can be called from a method, including one of the object itself; that method then
+    /// still runs to its end, and its caller gets the reply.
+    /// From another thread, it waits for the methods in progress.
+    pub fn unregisterObject(self: *Connection, path: []const u8) void {
+        self.objects_mutex.lockUncancelable(self.io);
+        defer self.objects_mutex.unlock(self.io);
+
+        const is_method = self.method_thread == std.Thread.getCurrentId();
+        var i: usize = 0;
+        while (i < self.registered_interfaces.items.len) {
+            const wrapper = self.registered_interfaces.items[i];
+            if (!std.mem.eql(u8, wrapper.path, path)) {
+                i += 1;
+                continue;
+            }
+            _ = self.registered_interfaces.orderedRemove(i);
+            if (wrapper.running > 0 and is_method) {
+                wrapper.removed = .free_when_idle;
+                // `path` can be that of the object, which lives on.
+                continue;
+            }
+            if (wrapper.running > 0) {
+                wrapper.removed = .awaited;
+                while (wrapper.running > 0) self.objects_idle.waitUncancelable(self.io, &self.objects_mutex);
+                // The list may have changed in the meantime.
+                i = 0;
+            }
+            self.destroyObject(wrapper);
+        }
+    }
+
+    fn destroyObject(self: *Connection, wrapper: *common.InterfaceWrapper) void {
+        wrapper.destroy(wrapper, self.__allocator);
+        self.__allocator.destroy(wrapper);
+    }
+
+    /// The interfaces of the object at `path`, which are kept until `finishMethods`.
+    fn startMethods(self: *Connection, path: []const u8, previous_thread: *std.Thread.Id) ![]*common.InterfaceWrapper {
+        self.objects_mutex.lockUncancelable(self.io);
+        defer self.objects_mutex.unlock(self.io);
+
+        var found: std.ArrayList(*common.InterfaceWrapper) = .empty;
+        errdefer found.deinit(self.__allocator);
+        for (self.registered_interfaces.items) |wrapper| {
+            if (std.mem.eql(u8, wrapper.path, path)) try found.append(self.__allocator, wrapper);
+        }
+        const interfaces = try found.toOwnedSlice(self.__allocator);
+        for (interfaces) |wrapper| wrapper.running += 1;
+        // With the poll backend, a method can cause another one.
+        previous_thread.* = self.method_thread;
+        self.method_thread = std.Thread.getCurrentId();
+        return interfaces;
+    }
+
+    fn finishMethods(self: *Connection, interfaces: []*common.InterfaceWrapper, previous_thread: std.Thread.Id) void {
+        self.objects_mutex.lockUncancelable(self.io);
+        defer self.objects_mutex.unlock(self.io);
+
+        self.method_thread = previous_thread;
+        for (interfaces) |wrapper| {
+            wrapper.running -= 1;
+            if (wrapper.running > 0) continue;
+            switch (wrapper.removed) {
+                .no => {},
+                .free_when_idle => self.destroyObject(wrapper),
+                .awaited => self.objects_idle.broadcast(self.io),
+            }
+        }
+        self.__allocator.free(interfaces);
     }
 
     /// Sends a reply to a method call.
@@ -1009,40 +1111,40 @@ pub const Connection = struct {
                 var intro_interfaces: std.ArrayList(u8) = .empty;
                 defer intro_interfaces.deinit(self.__allocator);
 
-                for (self.registered_interfaces.items) |*w| {
+                var previous_thread: std.Thread.Id = undefined;
+                const interfaces = try self.startMethods(p, &previous_thread);
+                defer self.finishMethods(interfaces, previous_thread);
+
+                for (interfaces) |w| {
                     if (handled) break;
+                    path_exists = true;
 
-                    // Check path first
-                    if (std.mem.eql(u8, w.path, p)) {
-                        path_exists = true;
+                    // Then check interface or Introspectable
+                    if (iface) |i| {
+                        if (std.mem.eql(u8, w.interface_name, i)) iface_exists = true;
 
-                        // Then check interface or Introspectable
-                        if (iface) |i| {
-                            if (std.mem.eql(u8, w.interface_name, i)) iface_exists = true;
+                        if (std.mem.eql(u8, i, "org.freedesktop.DBus.Introspectable") and
+                            member != null and std.mem.eql(u8, member.?, "Introspect"))
+                        {
+                            // Introspection needs a little special handling, because there may be multiple
+                            // interfaces implemented by the object, and we have to return all of them.
 
-                            if (std.mem.eql(u8, i, "org.freedesktop.DBus.Introspectable") and
-                                member != null and std.mem.eql(u8, member.?, "Introspect"))
-                            {
-                                // Introspection needs a little special handling, because there may be multiple
-                                // interfaces implemented by the object, and we have to return all of them.
+                            if (intro_interfaces.items.len == 0)
+                                // Begin the XML if this is the first interface
+                                try intro_interfaces.appendSlice(self.__allocator, xml_generator.xml_prelude);
 
-                                if (intro_interfaces.items.len == 0)
-                                    // Begin the XML if this is the first interface
-                                    try intro_interfaces.appendSlice(self.__allocator, xml_generator.xml_prelude);
-
-                                try intro_interfaces.appendSlice(self.__allocator, w.intro_xml);
-                            } else if (std.mem.eql(u8, w.interface_name, i) or
-                                std.mem.eql(u8, i, "org.freedesktop.DBus.Properties"))
-                            {
-                                // Dispatch
-                                const dispatch_result = try w.dispatch(w, self, msg);
-                                if (dispatch_result == .dispatched) handled = true;
-                            }
-                        } else {
-                            // Fallback dispatch
+                            try intro_interfaces.appendSlice(self.__allocator, w.intro_xml);
+                        } else if (std.mem.eql(u8, w.interface_name, i) or
+                            std.mem.eql(u8, i, "org.freedesktop.DBus.Properties"))
+                        {
+                            // Dispatch
                             const dispatch_result = try w.dispatch(w, self, msg);
                             if (dispatch_result == .dispatched) handled = true;
                         }
+                    } else {
+                        // Fallback dispatch
+                        const dispatch_result = try w.dispatch(w, self, msg);
+                        if (dispatch_result == .dispatched) handled = true;
                     }
                 }
 
@@ -1084,7 +1186,9 @@ pub const Connection = struct {
                             var seen_children = std.StringHashMap(void).init(self.__allocator);
                             defer seen_children.deinit();
 
-                            for (self.registered_interfaces.items) |*w| {
+                            self.objects_mutex.lockUncancelable(self.io);
+                            defer self.objects_mutex.unlock(self.io);
+                            for (self.registered_interfaces.items) |w| {
                                 if (std.mem.startsWith(u8, w.path, p)) {
                                     if (w.path.len > p.len) {
                                         var child_name: []const u8 = "";

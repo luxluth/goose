@@ -3,6 +3,7 @@ const core = @import("core.zig");
 const message = @import("message_utils.zig");
 const common = @import("common.zig");
 const Connection = @import("connection.zig").Connection;
+const isDeferred = @import("deferred.zig").isDeferred;
 const Value = core.value.Value;
 const GStr = core.value.GStr;
 const dbusAlignOf = core.value.dbusAlignOf;
@@ -266,23 +267,15 @@ pub fn getDispatchFn(comptime T: type) fn (*const common.InterfaceWrapper, *Conn
                         const fn_info = @typeInfo(field_type).@"fn";
                         if (fn_info.param_types.len > 0 and fn_info.param_types[0] == *T) {
                             if (std.mem.eql(u8, member, decl_name)) {
-                                var decoder = message.BodyDecoder.fromMessage(conn.__allocator, msg);
+                                // What the arguments are made of is only valid during the call.
+                                var arena: std.heap.ArenaAllocator = .init(conn.__allocator);
+                                defer arena.deinit();
+                                var decoder = message.BodyDecoder.fromMessage(arena.allocator(), msg);
                                 const ArgsType = std.meta.ArgsTuple(field_type);
                                 var args: ArgsType = undefined;
                                 args[0] = self_obj;
 
-                                var decoded_count: usize = 0;
-                                defer {
-                                    inline for (fn_info.param_types[1..], 1..) |param_type, i| {
-                                        const PT = param_type.?;
-                                        if (@typeInfo(PT) == .pointer and @typeInfo(PT).pointer.size == .slice) {
-                                            if (i <= decoded_count) {
-                                                conn.__allocator.free(args[i]);
-                                            }
-                                        }
-                                    }
-                                }
-
+                                comptime var deferred: ?usize = null;
                                 inline for (fn_info.param_types[1..], 1..) |param_type, i| {
                                     if (param_type.? == core.Message) {
                                         args[i] = msg;
@@ -290,10 +283,22 @@ pub fn getDispatchFn(comptime T: type) fn (*const common.InterfaceWrapper, *Conn
                                         args[i] = &msg;
                                     } else if (param_type.? == *Connection) {
                                         args[i] = conn;
+                                    } else if (comptime isDeferred(param_type.?)) {
+                                        if (deferred != null) @compileError(decl_name ++ " can only have one Deferred parameter");
+                                        deferred = i;
                                     } else {
-                                        args[i] = try decoder.decode(param_type.?);
+                                        args[i] = decoder.decode(param_type.?) catch |err| {
+                                            try conn.sendError(msg, "org.freedesktop.DBus.Error.InvalidArgs", @errorName(err));
+                                            return .dispatched;
+                                        };
                                     }
-                                    decoded_count = i;
+                                }
+
+                                if (comptime deferred) |i| {
+                                    if (fn_info.return_type != void) @compileError(decl_name ++ " has a Deferred parameter: it must return void, and report errors with `fail`");
+                                    args[i] = try .init(conn, msg);
+                                    @call(.auto, field_val, args);
+                                    return .dispatched;
                                 }
 
                                 const RetType = fn_info.return_type orelse void;

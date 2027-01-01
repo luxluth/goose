@@ -29,6 +29,18 @@ pub const InterfaceWrapper = struct {
     dispatch: *const fn (wrapper: *const InterfaceWrapper, conn: *Connection, msg: core.Message) anyerror!DispatchResult,
     destroy: *const fn (wrapper: *const InterfaceWrapper, allocator: std.mem.Allocator) void,
     interface_name: [:0]const u8,
+    /// Owned, like `intro_xml`.
     path: [:0]const u8,
     intro_xml: []const u8,
+    /// How many of its methods are running. The connection's `objects_mutex` guards this and `removed`.
+    running: u32 = 0,
+    removed: Removed = .no,
+
+    pub const Removed = enum {
+        no,
+        /// The last method to finish frees it.
+        free_when_idle,
+        /// A thread is waiting for its methods to finish, and then frees it.
+        awaited,
+    };
 };

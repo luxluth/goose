@@ -2,6 +2,7 @@ const std = @import("std");
 const core = @import("core.zig");
 const Value = core.value.Value;
 const Connection = @import("connection.zig").Connection;
+const isDeferred = @import("deferred.zig").isDeferred;
 
 pub const xml_prelude =
     \\<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN"
@@ -61,15 +62,20 @@ pub fn generateIntrospectionXml(allocator: std.mem.Allocator, comptime T: type, 
                     // Args (skip first which is self)
                     inline for (fn_info.param_types[1..], 0..) |param_type, i| {
                         if (param_type) |PT| {
-                            if (PT == core.Message or PT == *Connection) continue;
+                            if (PT == core.Message or PT == *Connection or comptime isDeferred(PT)) continue;
                             const sig = try getSignature(allocator, PT);
                             defer allocator.free(sig);
                             try out.print(allocator, "      <arg name=\"arg{d}\" type=\"{s}\" direction=\"in\"/>\n", .{ i, sig });
                         }
                     }
 
-                    // Return type
-                    const RetT = fn_info.return_type.?;
+                    // Return type, which may come later
+                    const RetT = comptime blk: {
+                        for (fn_info.param_types) |param_type| {
+                            if (param_type) |PT| if (isDeferred(PT)) break :blk PT.ReplyType;
+                        }
+                        break :blk fn_info.return_type.?;
+                    };
                     const CleanRetT = switch (@typeInfo(RetT)) {
                         .error_union => |eu| eu.payload,
                         else => RetT,
